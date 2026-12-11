@@ -115,7 +115,7 @@ type Crumb = {
   obj: SceneObject
   pos: vec3
   vel: vec3
-  state: "held" | "cursor" | "falling" | "onGlass" | "offGlass" | "onPaper" | "lifting"
+  state: "held" | "cupped" | "cursor" | "falling" | "onGlass" | "offGlass" | "onPaper" | "lifting"
   hand: "left" | "right" | null
   baseScale: vec3
   bitesLeft: number
@@ -462,6 +462,9 @@ export class FloorWindowController extends BaseScriptComponent {
   private realDt = 0
   // Where each wrist has been over the last quarter second while it holds a piece, for the throw
   private handTrail: {[k: string]: {p: vec3; t: number}[]} = {left: [], right: []}
+  // A handful: how long each open palm has been scooping, and how long since it stopped being a cup.
+  private cupScoop: {[k: string]: number} = {left: 0, right: 0}
+  private cupLost: {[k: string]: number} = {left: 0, right: 0}
   private floorHits: number[] = []
   private floorRay = 0
   private floorWait = 0
@@ -794,6 +797,111 @@ export class FloorWindowController extends BaseScriptComponent {
       return v
     }
     return new vec3((best.x - from.x) / T, v.y, (best.y - from.z) / T)
+  }
+
+  /**
+   * A handful. An open hand held palm up is a cup: dipped into the dish it fills, a piece at a time, and the
+   * pieces ride in the palm for as long as it stays level. Tip it, close it or drop it and they spill; flick it
+   * and they are thrown together and scatter.
+   */
+  private updateCups(dt: number) {
+    if (!this.placed) {
+      return
+    }
+    for (const handType of ["left", "right"] as const) {
+      const hand = IK.HandInputData.getHand(handType)
+      const mine: Crumb[] = []
+      for (const c of this.crumbs) {
+        if (c.state === "cupped" && c.hand === handType) {
+          mine.push(c)
+        }
+      }
+      let cupped = false
+      let palm = vec3.zero()
+      if (hand && hand.isTracked() && !hand.isPinching()) {
+        const w = hand.wrist.position
+        // Out of the palm: the two knuckles and the wrist give its plane, and which hand it is gives the side.
+        let n = hand.indexKnuckle.position.sub(w).cross(hand.pinkyKnuckle.position.sub(w))
+        if (handType === "left") {
+          n = n.uniformScale(-1)
+        }
+        const open = hand.middleTip.position.distance(w) > 9
+        // Easier to keep than to make, so a tremble does not spill it.
+        const level = n.length > 0.001 ? n.normalize().y : 0
+        cupped = open && level > (mine.length > 0 ? 0.45 : 0.65)
+        const centre = hand.getPalmCenter()
+        palm = this.worldToLocal(centre ? centre : w)
+      }
+      if (cupped) {
+        this.cupLost[handType] = 0
+        const trail = this.handTrail[handType]
+        const now = getTime()
+        trail.push({p: this.worldToLocal(hand.wrist.position), t: now})
+        while (trail.length > 0 && now - trail[0].t > 0.25) {
+          trail.shift()
+        }
+        const dx = palm.x - (this.standX + this.dishX)
+        const dz = palm.z - (this.standZ + this.dishZ)
+        const atDish = dx * dx + dz * dz < 30 * 30 && palm.y > this.standTop - 12 && palm.y < this.standTop + 35
+        if (atDish && mine.length < 6) {
+          this.cupScoop[handType] += dt
+          if (this.cupScoop[handType] > 0.28) {
+            this.cupScoop[handType] = 0
+            const c = this.spawnCrumb(palm)
+            if (c) {
+              c.state = "cupped"
+              c.hand = handType
+              mine.push(c)
+              this.playOne(this.handVoices, this.pickupTrack, 0.3, new vec3(this.standX, this.standTop + 6, this.standZ))
+            }
+          }
+        } else {
+          this.cupScoop[handType] = 0.12
+        }
+        // Four lie in the palm and the rest sit on top of them.
+        for (let i = 0; i < mine.length; i++) {
+          const top = i >= 4
+          const a = (top ? 0.8 + (i - 4) * Math.PI : i * Math.PI * 0.5) + (handType === "left" ? 0.4 : 0)
+          const r = top ? 1.1 : 2.3
+          const want = new vec3(palm.x + Math.cos(a) * r, palm.y + (top ? 3.9 : 1.9), palm.z + Math.sin(a) * r)
+          const c = mine[i]
+          c.pos = c.pos.add(want.sub(c.pos).uniformScale(Math.min(1, dt * 22)))
+          c.obj.getTransform().setLocalPosition(c.pos)
+        }
+        // A sharp lift of the hand throws the lot.
+        if (mine.length > 0 && !atDish) {
+          const v = this.throwVelocity(handType)
+          if (v.length > 170 && v.y > 50) {
+            this.spill(handType, mine, v)
+          }
+        }
+      } else if (mine.length > 0) {
+        this.cupLost[handType] += dt
+        if (this.cupLost[handType] > 0.12) {
+          this.spill(handType, mine, this.throwVelocity(handType))
+        }
+      }
+    }
+  }
+
+  /** The handful leaves the palm: dropped where it is, or thrown the way the hand was going, spreading as it flies. */
+  private spill(handType: "left" | "right", pieces: Crumb[], v: vec3) {
+    const speed = v.length
+    for (const c of pieces) {
+      c.state = "falling"
+      c.hand = null
+      c.age = 0
+      if (speed < 35) {
+        c.vel = new vec3((Math.random() - 0.5) * 14, 0, (Math.random() - 0.5) * 14)
+        continue
+      }
+      let u = speed > 560 ? v.uniformScale(560 / speed) : v
+      u = this.aimAssist(c.pos, u)
+      const spread = 10 + speed * 0.05
+      c.vel = new vec3(u.x + (Math.random() - 0.5) * spread, u.y + (Math.random() - 0.5) * spread * 0.6, u.z + (Math.random() - 0.5) * spread)
+    }
+    this.handTrail[handType] = []
+    this.cupLost[handType] = 0
   }
 
   /** The pinch opens: the piece keeps the motion the hand had, so a flick of the wrist tosses it. */
@@ -2879,6 +2987,9 @@ export class FloorWindowController extends BaseScriptComponent {
         c.obj.getTransform().setLocalPosition(new vec3(c.pos.x, c.pos.y + Math.sin(getTime() * 3) * 0.8, c.pos.z))
         continue
       }
+      if (c.state === "cupped") {
+        continue // carried in an open palm: see updateCups
+      }
       if (c.state === "held") {
         const hand = c.hand ? IK.HandInputData.getHand(c.hand) : null
         if (!hand || (c.age > 0.25 && !hand.isPinching())) {
@@ -4240,6 +4351,7 @@ export class FloorWindowController extends BaseScriptComponent {
     this.updateAudio(dt)
     this.updateGlowFx(dt)
 
+    this.updateCups(dt)
     this.updateCrumbs(dt)
     for (const p of this.pigeons) {
       this.updatePigeon(p, dt)
