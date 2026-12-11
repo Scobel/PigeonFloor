@@ -27,7 +27,15 @@ import {CLIP_JOINTS, HIPS_LEN, POSE_FLAP, POSE_LAND, POSE_PECK, PoseClip} from "
  */
 
 // The plain unlit material with its texture laid over the screen rather than over the mesh.
+// How long the scene takes to come in through the light, in seconds.
+const REVEAL_TIME = 2.8
+// How far below the floor the sky lies, in centimetres.
+const SKY_DEPTH = 3000
 const SKY_BIRD_MATERIAL = requireAsset("../FW_SkyBird.mat") as Material
+// Each place round the feeder has a voice of its own.
+const CHICK_TRACK = requireAsset("../Audio/chick_cheep.wav") as AudioTrackAsset
+const PAPER_TRACK = requireAsset("../Audio/paper_rustle.wav") as AudioTrackAsset
+const STONE_TRACK = requireAsset("../Audio/stone_grind.wav") as AudioTrackAsset
 
 const CLIP_IDLE = "Pigeon_Rig_v2|Pigeon_Idle"
 const CLIP_WALK = "Pigeon_Rig_v2|Pigeon_Walk"
@@ -438,6 +446,12 @@ export class FloorWindowController extends BaseScriptComponent {
   private placeFrames = 0
   private hitSession: HitTestSession | null = null
   private hitTime = 0
+  // The scene stays out of sight until the floor has been found, then springs up out of it.
+  private revealed = false
+  private revealT = -1
+  private revealMoteT = 0
+  private curtain: {obj: SceneObject; mat: Material} | null = null
+  private leaks: {obj: SceneObject; mat: Material; delay: number; col: vec3; y: number}[] = []
   private floorY: number | null = null
   /** Centre of the food stand on the floor (local XZ). */
   private standX = 0
@@ -603,7 +617,7 @@ export class FloorWindowController extends BaseScriptComponent {
         const c = this.spawnCrumb(new vec3(cx, this.standTop + 9, cz))
         if (c) {
           c.state = "cursor"
-          this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
+          this.playOne(this.handVoices, this.pickupTrack, 0.3, new vec3(this.standX, this.standTop + 6, this.standZ))
         }
       }
       return
@@ -628,7 +642,7 @@ export class FloorWindowController extends BaseScriptComponent {
       if (!held) {
         return
       }
-      this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
+      this.playOne(this.handVoices, this.pickupTrack, 0.3, new vec3(this.standX, this.standTop + 6, this.standZ))
     }
     // Into the flying birds' ring it is lobbed high, so one of them can take it out of the air.
     const T = this.areaAt(x, z) === this.sky && this.sky ? 1.1 : 0.75
@@ -682,7 +696,7 @@ export class FloorWindowController extends BaseScriptComponent {
     const c = this.spawnCrumb(new vec3(this.standX + this.dishX, this.standTop + 9, this.standZ + this.dishZ))
     if (c) {
       c.state = "cursor"
-      this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
+      this.playOne(this.handVoices, this.pickupTrack, 0.3, new vec3(this.standX, this.standTop + 6, this.standZ))
     }
   }
 
@@ -710,7 +724,7 @@ export class FloorWindowController extends BaseScriptComponent {
     if (c) {
       c.hand = handType
       this.handTrail[handType] = []
-      this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
+      this.playOne(this.handVoices, this.pickupTrack, 0.3, new vec3(this.standX, this.standTop + 6, this.standZ))
     }
   }
 
@@ -1634,8 +1648,8 @@ export class FloorWindowController extends BaseScriptComponent {
     }
     // The cloud layer nearer the pane drifts a little faster than the sky far below.
     if (this.cloudLayer) {
-      this.cloudShift = (this.cloudShift + dt * 7) % 900
-      this.cloudLayer.getTransform().setLocalPosition(new vec3(this.cloudShift, -520, this.cloudShift * 0.35))
+      this.cloudShift = (this.cloudShift + dt * 11) % 1800
+      this.cloudLayer.getTransform().setLocalPosition(new vec3(this.cloudShift, -1200, this.cloudShift * 0.35))
     }
   }
 
@@ -1684,9 +1698,31 @@ export class FloorWindowController extends BaseScriptComponent {
       o[3] = this.smooth(0.07, 0.55, r)
     })
     const haze = this.quadObject("SkyHaze", this.sceneObject, this.texMat(hazeTex, new vec4(0.8, 0.88, 0.97, 0.7), BlendMode.Normal), 1)
-    haze.getTransform().setLocalPosition(new vec3(0, -880, 0))
+    haze.getTransform().setLocalPosition(new vec3(0, -(SKY_DEPTH - 40), 0))
     haze.getTransform().setLocalRotation(flat)
-    haze.getTransform().setLocalScale(new vec3(12400, 12400, 1))
+    haze.getTransform().setLocalScale(new vec3(SKY_DEPTH * 13.8, SKY_DEPTH * 13.8, 1))
+
+    // The sky itself lies far below, so it barely shifts against the rim of the hole as the head moves, the way
+    // real sky does; its clouds are drawn small, and the camera is let see that far.
+    for (let i = 0; i < this.sceneObject.getChildrenCount(); i++) {
+      const child = this.sceneObject.getChild(i)
+      if (child.name !== "Sky") {
+        continue
+      }
+      child.getTransform().setLocalPosition(new vec3(0, -SKY_DEPTH, 0))
+      child.getTransform().setLocalScale(new vec3(SKY_DEPTH * 14, 1, SKY_DEPTH * 14))
+      const v = child.getComponent("Component.RenderMeshVisual") as RenderMeshVisual
+      if (v && v.mainMaterial) {
+        const pass = v.mainMaterial.mainPass as any
+        pass.uv2Scale = new vec2(30, 30)
+      }
+    }
+    if (this.camera) {
+      const cam = this.camera.getComponent("Component.Camera") as Camera
+      if (cam && cam.far < SKY_DEPTH * 12) {
+        cam.far = SKY_DEPTH * 12
+      }
+    }
 
     // Thin cloud, repeating without seams.
     const P = [4, 8, 16, 32]
@@ -1733,6 +1769,7 @@ export class FloorWindowController extends BaseScriptComponent {
       }
     }
     this.cloudLayer = this.makeVisual("SkyCloudLayer", verts, indices, this.texMat(cloudTex, new vec4(1, 0.99, 0.96, 0.4), BlendMode.Normal), 2, true)
+    this.cloudLayer.getTransform().setLocalScale(new vec3(2, 1, 2))
 
     // Ceiling lights mirrored in the pane: they sit as far below it as the lights hang above the floor.
     const lightMat = this.glow(0.9, 0.95, 1, 0.14)
@@ -2322,10 +2359,28 @@ export class FloorWindowController extends BaseScriptComponent {
         t.setWorldPosition(new vec3(want.x - off.x, camPos.y - this.eyeHeight, want.z - off.z))
       }
       this.placed = true
-      // Every area's birds are there from the start, so each ring can be seen for what it is.
-      this.wakeAreas()
       this.startFloorSearch()
+      // Out of sight until the floor is known, so nothing is ever seen at the wrong height. The Preview panel has
+      // no floor to find, so there it appears at once.
+      t.setLocalScale(new vec3(0.001, 0.001, 0.001))
+      if (global.deviceInfoSystem.isEditor() || !this.hitSession) {
+        this.reveal()
+      }
       return
+    }
+    if (!this.revealed) {
+      // The floor is settled (the search stops itself once six readings agree), or it could not be seen in
+      // eight seconds and the guessed height has to do.
+      const settled = this.floorY !== null && !this.hitSession
+      if (settled || this.hitTime > 8) {
+        if (this.floorY !== null) {
+          const cur = t.getWorldPosition()
+          t.setWorldPosition(new vec3(cur.x, this.floorY, cur.z))
+        }
+        this.reveal()
+      }
+    } else if (this.revealT >= 0) {
+      this.updateReveal(dt)
     }
     // The height is then taken from the real floor. The floor is looked for where the depth camera can see it
     // well, a step or two in front of the wearer, not out at the hole five metres off; a level floor is at the
@@ -2379,9 +2434,17 @@ export class FloorWindowController extends BaseScriptComponent {
         const sorted = this.floorHits.slice().sort((a, b) => a - b)
         const low = sorted[1]
         const near = sorted.filter((y) => Math.abs(y - low) < 8)
-        this.floorY = near[Math.floor(near.length / 2)]
+        const y = near[Math.floor(near.length / 2)]
+        // Nothing on the floor may be seen to creep: a new reading replaces the old only if it differs by more
+        // than a centimetre and a half, and once six readings agree the height is settled for good.
+        if (this.floorY === null || Math.abs(y - this.floorY) > 1.5) {
+          this.floorY = y
+        }
+        if (near.length >= 6) {
+          this.stopFloorSearch()
+        }
       }
-      if (this.floorHits.length >= 24 || this.hitTime > 60) {
+      if (this.hitSession && (this.floorHits.length >= 24 || this.hitTime > 60)) {
         this.stopFloorSearch()
       }
     }
@@ -2391,6 +2454,99 @@ export class FloorWindowController extends BaseScriptComponent {
       if (Math.abs(d) > 0.05) {
         t.setWorldPosition(new vec3(cur.x, cur.y + d * Math.min(1, dt * 3), cur.z))
       }
+    }
+  }
+
+  /**
+   * The scene comes in the way light leaks onto film: warm blooms swell over each place and drift off while
+   * everything beneath them fades up out of nothing, and motes of light rise from the floor.
+   */
+  private reveal() {
+    if (this.revealed) {
+      return
+    }
+    this.revealed = true
+    this.revealT = 0
+    this.revealMoteT = 0
+    this.getTransform().setLocalScale(new vec3(1, 1, 1))
+    // A veil across the whole view that clears slowly: on the glasses black is nothing at all, so the scene
+    // behind it grows out of the room rather than switching on.
+    if (this.camera) {
+      const white = this.makeTexture(2, (u, v, o) => {
+        o[0] = 1
+        o[1] = 1
+        o[2] = 1
+        o[3] = 1
+      })
+      const mat = this.texMat(white, new vec4(0, 0, 0, 1), BlendMode.Normal)
+      mat.mainPass.depthTest = false
+      const obj = this.quadObject("RevealVeil", this.camera, mat, 9000)
+      obj.getTransform().setLocalPosition(new vec3(0, 0, -30))
+      obj.getTransform().setLocalScale(new vec3(400, 400, 1))
+      this.curtain = {obj, mat}
+    }
+    const tones = [new vec3(1, 0.62, 0.28), new vec3(1, 0.8, 0.5), new vec3(1, 0.5, 0.42)]
+    const spots: vec2[] = [new vec2(this.standX, this.standZ)]
+    for (const name of AREA_RING) {
+      spots.push(this.areaCentre(name))
+    }
+    for (let i = 0; i < spots.length; i++) {
+      const mat = this.glow(1, 1, 1, 0)
+      const obj = this.quadObject("LightLeak", this.sceneObject, mat, 8990)
+      const y = 35 + Math.random() * 40
+      obj.getTransform().setLocalPosition(new vec3(spots[i].x, y, spots[i].y))
+      obj.getTransform().setLocalScale(new vec3(1, 1, 1))
+      this.billboards.push(obj)
+      this.leaks.push({obj, mat, delay: i === 0 ? 0 : 0.15 + Math.random() * 0.7, col: tones[i % tones.length], y})
+    }
+    // The birds of every place come in as it clears, so each ring can be seen for what it is.
+    this.wakeAreas()
+    this.playOne(this.birdVoices, this.pick(this.flapTrack1, this.flapTrack2, null), 0.4, new vec3(this.standX, 60, this.standZ))
+  }
+
+  private updateReveal(dt: number) {
+    this.revealT += dt
+    const T = REVEAL_TIME
+    const u = Math.min(1, this.revealT / T)
+    if (this.curtain) {
+      const a = 1 - this.smooth(0.05, 0.8, u)
+      this.curtain.mat.mainPass.baseColor = new vec4(0, 0, 0, a)
+    }
+    for (const l of this.leaks) {
+      const k = Math.max(0, Math.min(1, (this.revealT - l.delay * T * 0.3) / (T * 0.75)))
+      // Swells quickly, lingers, thins away; all the while it widens and lifts.
+      const f = Math.pow(Math.sin(Math.PI * Math.pow(k, 0.6)), 1.5) * 0.8
+      const sc = 90 + 330 * k
+      const p = l.obj.getTransform().getLocalPosition()
+      l.obj.getTransform().setLocalPosition(new vec3(p.x, l.y + 45 * k, p.z))
+      l.obj.getTransform().setLocalScale(new vec3(sc, sc, sc))
+      l.mat.mainPass.baseColor = new vec4(l.col.x * f, l.col.y * f, l.col.z * f, 1)
+    }
+    if (u < 0.75) {
+      this.revealMoteT -= dt
+      while (this.revealMoteT <= 0) {
+        this.revealMoteT += 0.045
+        const c = Math.random() < 0.25 ? new vec2(this.standX, this.standZ) : this.areaCentre(AREA_RING[Math.floor(Math.random() * AREA_RING.length)])
+        const a = Math.random() * Math.PI * 2
+        const r = Math.sqrt(Math.random()) * AREA_RADIUS
+        this.spawnSpark(
+          new vec3(c.x + Math.cos(a) * r, 2 + Math.random() * 10, c.y + Math.sin(a) * r),
+          new vec3((Math.random() - 0.5) * 14, 45 + Math.random() * 60, (Math.random() - 0.5) * 14),
+          1.3 + Math.random() * 0.9,
+          4 + Math.random() * 4
+        )
+      }
+    }
+    if (u >= 1) {
+      if (this.curtain) {
+        this.curtain.obj.destroy()
+        this.curtain = null
+      }
+      for (const l of this.leaks) {
+        l.obj.destroy()
+      }
+      this.leaks = []
+      this.revealT = -1
     }
   }
 
@@ -2804,20 +2960,32 @@ export class FloorWindowController extends BaseScriptComponent {
             if (area && area === this.sky) {
               // The flying birds never come down for it: left alone, it lifts off the floor and is lost in the air.
               c.state = "lifting"
-              this.playOne(this.handVoices, this.crumbLandTrack, 0.4, c.pos)
+              this.playOne(this.handVoices, this.crumbLandTrack, 0.16, c.pos)
             } else if (area) {
               c.state = "onPaper"
+              // Heard once as the birds there take notice, and again as the piece is eaten.
+              const voice =
+                area === this.chick ? CHICK_TRACK : area === this.paper ? PAPER_TRACK : area === this.stone ? STONE_TRACK : null
               area.onFood(c.pos.x, c.pos.z, () => {
                 c.bitesLeft = 0
+                this.playOne(
+                  this.peckVoices,
+                  voice ? voice : this.pick(this.peckTrack1, this.peckTrack2, this.peckTrack3),
+                  voice ? 0.4 : 0.2,
+                  c.pos
+                )
               })
-              this.playOne(this.handVoices, this.crumbLandTrack, 0.4, c.pos)
+              if (voice) {
+                this.playOne(this.birdVoices, voice, 0.28, c.pos)
+              }
+              this.playOne(this.handVoices, this.crumbLandTrack, 0.16, c.pos)
             }
             if (onGlass) {
               this.spawnRipple(c.pos)
               this.onFoodLanded()
               // Heads come round to it one after another, even on birds too far off to go for it yet.
               this.alertFlock(c.pos.x, c.pos.z, 400, null, 0.5)
-              this.playOne(this.handVoices, this.crumbLandTrack, 0.4, c.pos)
+              this.playOne(this.handVoices, this.crumbLandTrack, 0.16, c.pos)
             }
           }
         }
