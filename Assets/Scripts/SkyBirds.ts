@@ -1,7 +1,7 @@
 /**
  * Experience 3: sky birds (after Magritte's "La Grande Famille"). Each pigeon is a cut-out with blue sky and
  * cloud showing through it; the sky stays put while the bird moves across it. They circle over their part of
- * the floor, and when food lands there the nearest come down, stand on the floor to eat it, and go up again.
+ * the floor and never come down: food thrown their way is taken out of the air, and what reaches the floor is left.
  */
 
 import {blendClips, wakeClips, startClips} from "./FeedExtras"
@@ -48,8 +48,6 @@ export class SkyBirds {
   z = 0
   radius = 85
   private birds: SkyBird[] = []
-  // food that landed while every bird was busy: taken as soon as one is free
-  private pending: {x: number; z: number; eat: () => void}[] = []
 
   constructor(
     private parent: SceneObject,
@@ -157,30 +155,8 @@ export class SkyBirds {
     }
   }
 
-  /** Food has come to rest at (x, z): the nearest birds in the air come down to it. */
-  onFood(x: number, z: number, eat: () => void) {
-    const free = this.birds.filter((b) => this.isFree(b))
-    free.sort((a, b) => this.dist2(a, x, z) - this.dist2(b, x, z))
-    const n = Math.min(free.length, 2 + (Math.random() < 0.4 ? 1 : 0))
-    if (n === 0) {
-      // Every bird is busy: it waits for the first one free.
-      this.pending.push({x, z, eat})
-      return
-    }
-    const base = Math.random() * Math.PI * 2
-    for (let i = 0; i < n; i++) {
-      const b = free[i]
-      // They stand round the food, beaks towards it.
-      const a = base + (i / n) * Math.PI * 2
-      b.gx = x + Math.cos(a) * 11
-      b.gz = z + Math.sin(a) * 11
-      b.facing = Math.atan2(x - b.gx, z - b.gz)
-      b.want = 1
-      b.stay = 4 + i * 0.8 + Math.random() * 1.5
-      b.peckT = -i * 0.25
-      b.eat = i === 0 ? eat : null
-    }
-  }
+  /** Food on the floor is nothing to them: they take it out of the air or not at all. */
+  onFood(x: number, z: number, eat: () => void) {}
 
   private isFree(b: SkyBird): boolean {
     return b.enter >= 1 && b.want === 0 && b.down < 0.05 && b.catchT < 0 && b.backT < 0
@@ -191,32 +167,38 @@ export class SkyBirds {
    * darts to where it is about to be and takes it. Returns false if no bird can get there.
    */
   tryCatch(pos: vec3, vel: vec3, gravity: number, taken: () => void): boolean {
-    if (!this.inside(pos.x, pos.z) || pos.y < 45) {
+    // Only food that is going to come down in their ring, and is still well clear of the floor.
+    const FLOOR = 26
+    const disc = vel.y * vel.y + 2 * gravity * Math.max(0, pos.y - FLOOR)
+    const tLow = (vel.y + Math.sqrt(disc)) / gravity // when it drops below catching height
+    if (pos.y < FLOOR || tLow < 0.16) {
       return false
     }
-    // Meet it a moment ahead, but well before it reaches the floor.
-    let T = 0.38
-    for (let i = 0; i < 4; i++) {
-      const y = pos.y + vel.y * T - 0.5 * gravity * T * T
-      if (y >= 28) {
-        break
-      }
-      T *= 0.7
-    }
-    if (T < 0.14) {
+    const tLand = (vel.y + Math.sqrt(vel.y * vel.y + 2 * gravity * Math.max(0, pos.y))) / gravity
+    if (!this.inside(pos.x + vel.x * tLand, pos.z + vel.z * tLand)) {
       return false
     }
-    const at = new vec3(pos.x + vel.x * T, pos.y + vel.y * T - 0.5 * gravity * T * T, pos.z + vel.z * T)
+    const free = this.birds.filter((b) => this.isFree(b))
+    if (free.length === 0) {
+      return false
+    }
+    // The earliest moment any bird can be there: it is taken as high and as soon as possible.
+    const REACH = 430 // cm/s in the dash
     let best: SkyBird | null = null
-    let bestD = 190
-    for (const b of this.birds) {
-      if (this.isFree(b)) {
-        const d = b.pos.distance(at)
+    let at = pos
+    let T = 0
+    for (let t = 0.16; t <= tLow && !best; t += 0.04) {
+      const p = new vec3(pos.x + vel.x * t, pos.y + vel.y * t - 0.5 * gravity * t * t, pos.z + vel.z * t)
+      let bestD = REACH * t
+      for (const b of free) {
+        const d = b.pos.distance(p)
         if (d < bestD) {
           bestD = d
           best = b
         }
       }
+      at = p
+      T = t
     }
     if (!best) {
       return false
@@ -260,10 +242,6 @@ export class SkyBirds {
   }
 
   update(dt: number) {
-    if (this.pending.length > 0 && this.birds.some((b) => this.isFree(b))) {
-      const p = this.pending.shift()
-      this.onFood(p.x, p.z, p.eat)
-    }
     if (dt <= 0) {
       return
     }

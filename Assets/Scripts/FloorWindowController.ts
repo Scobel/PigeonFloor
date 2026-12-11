@@ -74,7 +74,7 @@ const AREA_RING = ["hole", "sky", "stone", "chick", "paper", "golconda"]
 // What is written on the small stand by each place, in the manner of the feeder's own sign.
 const AREA_SIGNS: {[k: string]: string[]} = {
   hole: ["Ceci n'est pas un trou.", "C'est le ciel, sous vos pieds."],
-  sky: ["Ceci n'est pas un vol.", "Le pain apprend le ciel."],
+  sky: ["Ceci n'est pas un vol.", "Ils ne mangent qu'en plein ciel."],
   stone: ["Ceci n'est pas une statue.", "Elle attend son pain."],
   chick: ["Ceci n'est pas un petit oiseau.", "Pas pour longtemps."],
   paper: ["Ceci n'est pas du papier.", "Ceci n'est pas un oiseau."],
@@ -107,7 +107,7 @@ type Crumb = {
   obj: SceneObject
   pos: vec3
   vel: vec3
-  state: "held" | "cursor" | "falling" | "onGlass" | "offGlass" | "onPaper"
+  state: "held" | "cursor" | "falling" | "onGlass" | "offGlass" | "onPaper" | "lifting"
   hand: "left" | "right" | null
   baseScale: vec3
   bitesLeft: number
@@ -603,7 +603,7 @@ export class FloorWindowController extends BaseScriptComponent {
         const c = this.spawnCrumb(new vec3(cx, this.standTop + 9, cz))
         if (c) {
           c.state = "cursor"
-          this.playOne(this.handVoices, this.pickupTrack, 0.6)
+          this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
         }
       }
       return
@@ -628,7 +628,7 @@ export class FloorWindowController extends BaseScriptComponent {
       if (!held) {
         return
       }
-      this.playOne(this.handVoices, this.pickupTrack, 0.6)
+      this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
     }
     // Into the flying birds' ring it is lobbed high, so one of them can take it out of the air.
     const T = this.areaAt(x, z) === this.sky && this.sky ? 1.1 : 0.75
@@ -682,7 +682,7 @@ export class FloorWindowController extends BaseScriptComponent {
     const c = this.spawnCrumb(new vec3(this.standX + this.dishX, this.standTop + 9, this.standZ + this.dishZ))
     if (c) {
       c.state = "cursor"
-      this.playOne(this.handVoices, this.pickupTrack, 0.6)
+      this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
     }
   }
 
@@ -710,7 +710,7 @@ export class FloorWindowController extends BaseScriptComponent {
     if (c) {
       c.hand = handType
       this.handTrail[handType] = []
-      this.playOne(this.handVoices, this.pickupTrack, 0.6)
+      this.playOne(this.handVoices, this.pickupTrack, 0.6, new vec3(this.standX, this.standTop + 6, this.standZ))
     }
   }
 
@@ -2189,20 +2189,45 @@ export class FloorWindowController extends BaseScriptComponent {
 
   // ---------------------------------------------------------------- sound
 
+  /**
+   * Each voice has an object of its own, so a sound can be put where the thing that makes it is and heard from
+   * there. Sounds tied to the hand or to something seen happening are low-latency; the rest save power.
+   */
   private makeVoice(lowLatency: boolean): AudioComponent {
-    const a = this.sceneObject.createComponent("Component.AudioComponent") as AudioComponent
+    const o = global.scene.createSceneObject("Voice")
+    o.setParent(this.sceneObject)
+    const a = o.createComponent("Component.AudioComponent") as AudioComponent
     a.playbackMode = lowLatency ? Audio.PlaybackMode.LowLatency : Audio.PlaybackMode.LowPower
+    try {
+      const sp = a.spatialAudio
+      sp.enabled = true
+      sp.positionEffect.enabled = true
+      sp.directivityEffect.enabled = false
+      // Full strength within arm's reach of the feeder, falling away gently: the hole is five metres off and
+      // must still be heard.
+      sp.distanceEffect.enabled = true
+      sp.distanceEffect.type = Audio.DistanceCurveType.Logarithm
+      sp.distanceEffect.minDistance = 220
+      sp.distanceEffect.maxDistance = 2200
+    } catch (e) {
+      // plays unplaced
+    }
     return a
   }
 
   /** A quiet, sparse mix: a few shared voices, so only so many sounds can ever overlap. */
   private buildAudio() {
     try {
+      // Placed sound needs ears: the listener rides on the camera.
+      if (this.camera && !this.camera.getComponent("Component.AudioListenerComponent")) {
+        this.camera.createComponent("Component.AudioListenerComponent")
+      }
       for (let i = 0; i < 3; i++) {
         this.birdVoices.push(this.makeVoice(false))
       }
       for (let i = 0; i < 2; i++) {
-        this.peckVoices.push(this.makeVoice(false))
+        // A peck is heard as the beak is seen to strike.
+        this.peckVoices.push(this.makeVoice(true))
         this.handVoices.push(this.makeVoice(true))
       }
       if (this.ambienceTrack) {
@@ -2217,13 +2242,15 @@ export class FloorWindowController extends BaseScriptComponent {
   }
 
   /** Plays a one-shot on the first free voice of a group; dropped if they are all busy. */
-  private playOne(voices: AudioComponent[], track: AudioTrackAsset, volume: number) {
+  private playOne(voices: AudioComponent[], track: AudioTrackAsset, volume: number, at: vec3 | null = null) {
     if (!track || this.recording) {
       return
     }
     for (const v of voices) {
       if (!v.isPlaying()) {
         try {
+          // where it comes from: the given point, or the middle of the hole
+          v.getSceneObject().getTransform().setLocalPosition(at ? at : new vec3(0, 0, 0))
           v.audioTrack = track
           v.volume = Math.max(0, Math.min(1, volume * this.masterVolume))
           v.play(1)
@@ -2318,14 +2345,23 @@ export class FloorWindowController extends BaseScriptComponent {
       if (ask) {
         this.floorWait = 0.2
       }
-      // a different spot each time: 90 to 210 cm ahead, a little to either side
+      // The depth map covers only what the glasses are looking at, so the rays go out through the view itself,
+      // a different one each time: from a little below the line of sight down to steeply below it, and a little
+      // to either side. Whenever the wearer glances at the floor (they are led to, by the hole) some of them land.
       this.floorRay++
-      const ahead = 90 + (this.floorRay % 4) * 40
-      const across = ((this.floorRay % 3) - 1) * 35
-      const aim = cam.add(fwd.uniformScale(ahead)).add(side.uniformScale(across))
+      const look = camT.back
+      const flat = Math.sqrt(look.x * look.x + look.z * look.z)
+      const pitch = Math.atan2(look.y, Math.max(1e-4, flat)) - (0.1 + (this.floorRay % 4) * 0.13)
+      const yaw = ((this.floorRay % 3) - 1) * 0.2
+      const cp = Math.cos(Math.max(-1.45, pitch))
+      const sp = Math.sin(Math.max(-1.45, pitch))
+      const dir = fwd
+        .uniformScale(cp * Math.cos(yaw))
+        .add(side.uniformScale(cp * Math.sin(yaw)))
+        .add(new vec3(0, sp, 0))
       const session = this.hitSession
-      if (ask) {
-        session.hitTest(cam, new vec3(aim.x, cam.y - 260, aim.z), (hit) => {
+      if (ask && dir.y < -0.12) {
+        session.hitTest(cam, cam.add(dir.uniformScale(700)), (hit) => {
           if (!hit || this.hitSession !== session) {
             return
           }
@@ -2337,10 +2373,15 @@ export class FloorWindowController extends BaseScriptComponent {
         })
       }
       if (this.floorHits.length >= 5) {
+        // A table or a sofa is level too, and higher: the floor is the lowest level thing seen. The second
+        // lowest reading stands for it (one stray low reading cannot), and the readings within a hand's breadth
+        // of that are averaged by their middle one.
         const sorted = this.floorHits.slice().sort((a, b) => a - b)
-        this.floorY = sorted[Math.floor(sorted.length / 2)]
+        const low = sorted[1]
+        const near = sorted.filter((y) => Math.abs(y - low) < 8)
+        this.floorY = near[Math.floor(near.length / 2)]
       }
-      if (this.floorHits.length >= 15 || this.hitTime > 30) {
+      if (this.floorHits.length >= 24 || this.hitTime > 60) {
         this.stopFloorSearch()
       }
     }
@@ -2357,7 +2398,9 @@ export class FloorWindowController extends BaseScriptComponent {
     try {
       const worldQuery = require("LensStudio:WorldQueryModule") as WorldQueryModule
       const options = HitTestSessionOptions.create()
-      options.filter = true
+      // No smoothing between readings: each ray looks at a different spot, and blending them would smear a
+      // table into the floor. The readings are sorted out above instead.
+      options.filter = false
       this.hitSession = worldQuery.createHitTestSessionWithOptions(options)
       this.hitSession.start()
     } catch (e) {
@@ -2539,6 +2582,8 @@ export class FloorWindowController extends BaseScriptComponent {
     stand.setParent(root)
     stand.layer = this.sceneObject.layer
     stand.getTransform().setLocalPosition(new vec3(px, 0, pz))
+    // A little smaller than the feeder's own sign, so the six of them stay quiet beside it.
+    stand.getTransform().setLocalScale(new vec3(0.8, 0.8, 0.8))
     // It faces whoever stands at the feeder.
     stand.getTransform().setLocalRotation(quat.angleAxis(Math.atan2(this.standX - px, this.standZ - pz), vec3.up()))
     const pv: number[] = []
@@ -2688,7 +2733,9 @@ export class FloorWindowController extends BaseScriptComponent {
             c.state = "falling"
           }
         } else if (hand.isTracked()) {
-          c.pos = this.worldToLocal(this.pinchPoint(c.hand))
+          // Fingertips tremble from frame to frame: the piece follows them closely but not slavishly.
+          const tip = this.worldToLocal(this.pinchPoint(c.hand))
+          c.pos = c.pos.add(tip.sub(c.pos).uniformScale(Math.min(1, dt * 28)))
           c.obj.getTransform().setLocalPosition(c.pos)
           // Remember how the wrist is moving, for the toss.
           const trail = this.handTrail[c.hand]
@@ -2707,7 +2754,7 @@ export class FloorWindowController extends BaseScriptComponent {
             const a = (k / 6) * Math.PI * 2 + Math.random()
             this.spawnSpark(c.pos, new vec3(Math.cos(a) * 16, 6 + Math.random() * 14, Math.sin(a) * 16), 0.7 + Math.random() * 0.4, 3.2)
           }
-          this.playOne(this.peckVoices, this.pick(this.peckTrack1, this.peckTrack2, this.peckTrack3), 0.2)
+          this.playOne(this.peckVoices, this.pick(this.peckTrack1, this.peckTrack2, this.peckTrack3), 0.2, c.pos)
           c.obj.destroy()
           this.crumbs.splice(i, 1)
           continue
@@ -2754,23 +2801,43 @@ export class FloorWindowController extends BaseScriptComponent {
             // right the sky birds, to its left the hanging ones. Food anywhere on a side is theirs, and they come
             // to wherever it lies.
             const area = onGlass ? null : this.areaAt(c.pos.x, c.pos.z)
-            if (area) {
+            if (area && area === this.sky) {
+              // The flying birds never come down for it: left alone, it lifts off the floor and is lost in the air.
+              c.state = "lifting"
+              this.playOne(this.handVoices, this.crumbLandTrack, 0.4, c.pos)
+            } else if (area) {
               c.state = "onPaper"
               area.onFood(c.pos.x, c.pos.z, () => {
                 c.bitesLeft = 0
               })
-              this.playOne(this.handVoices, this.crumbLandTrack, 0.4)
+              this.playOne(this.handVoices, this.crumbLandTrack, 0.4, c.pos)
             }
             if (onGlass) {
               this.spawnRipple(c.pos)
               this.onFoodLanded()
               // Heads come round to it one after another, even on birds too far off to go for it yet.
               this.alertFlock(c.pos.x, c.pos.z, 400, null, 0.5)
-              this.playOne(this.handVoices, this.crumbLandTrack, 0.4)
+              this.playOne(this.handVoices, this.crumbLandTrack, 0.4, c.pos)
             }
           }
         }
         c.obj.getTransform().setLocalPosition(c.pos)
+      } else if (c.state === "lifting") {
+        if (c.age > 1.1) {
+          const u = c.age - 1.1
+          c.pos = new vec3(
+            c.pos.x + Math.sin(u * 2.1 + c.phase) * 5 * dt,
+            c.pos.y + Math.min(30, 8 + u * 22) * dt,
+            c.pos.z + Math.cos(u * 1.7 + c.phase) * 5 * dt
+          )
+          c.obj.getTransform().setLocalPosition(c.pos)
+          c.shrink = Math.max(0, Math.min(c.shrink, 1 - (c.pos.y - 35) / 60))
+          c.trail += dt
+          if (c.trail > 0.12) {
+            c.trail = 0
+            this.spawnSpark(c.pos, new vec3(0, -5, 0), 0.6, 3.2)
+          }
+        }
       } else if (c.state === "offGlass" && c.age > 5) {
         // Out of the pigeons' reach: quietly goes away.
         c.shrink = Math.max(0, c.shrink - dt * 1.5)
@@ -2787,7 +2854,7 @@ export class FloorWindowController extends BaseScriptComponent {
       c.obj.getTransform().setLocalScale(c.baseScale.uniformScale(Math.max(0.001, c.shrink)))
       const gone =
         ((c.state === "onGlass" || c.state === "onPaper") && c.bitesLeft <= 0 && c.shrink < 0.06) ||
-        (c.state === "offGlass" && c.shrink <= 0.01)
+        ((c.state === "offGlass" || c.state === "lifting") && c.shrink <= 0.01)
       if (gone) {
         for (const p of this.pigeons) {
           if (p.crumb === c) {
@@ -3082,10 +3149,10 @@ export class FloorWindowController extends BaseScriptComponent {
     if (!p.flapPlayed && (1 - t) * p.flyDur <= 2.75) {
       // Timed so the settle at the end of the sound meets the touchdown.
       p.flapPlayed = true
-      this.playOne(this.birdVoices, this.pick(this.flapTrack1, this.flapTrack2, null), 0.7)
+      this.playOne(this.birdVoices, this.pick(this.flapTrack1, this.flapTrack2, null), 0.7, new vec3(p.x, 0, p.z))
     }
     if (t >= 1) {
-      this.playOne(this.birdVoices, this.landTrack, 0.45)
+      this.playOne(this.birdVoices, this.landTrack, 0.45, new vec3(p.x, 0, p.z))
       p.y = -0.6
       p.state = "land"
       p.landT = 0
@@ -3254,7 +3321,7 @@ export class FloorWindowController extends BaseScriptComponent {
         p.speed = 0
         p.bounceT = 0
         p.bounceAmp = 0.09
-        this.playOne(this.birdVoices, this.landTrack, 0.16)
+        this.playOne(this.birdVoices, this.landTrack, 0.16, new vec3(p.x, 0, p.z))
       }
     } else if (p.state === "land") {
       // Touchdown: carries forward a couple of steps, sinks and springs back, folds its wings.
@@ -3384,7 +3451,7 @@ export class FloorWindowController extends BaseScriptComponent {
             const short = Math.max(0, dist - 3) / dist
             p.toX = p.x + dx * short
             p.toZ = p.z + dz * short
-            this.playOne(this.birdVoices, this.pick(this.flapTrack1, this.flapTrack2, null), 0.22)
+            this.playOne(this.birdVoices, this.pick(this.flapTrack1, this.flapTrack2, null), 0.22, new vec3(p.x, 0, p.z))
           }
         } else if (dist > 11 * sf) {
           // A quick gap: one or two hops, each started facing the way it is going.
@@ -3516,7 +3583,7 @@ export class FloorWindowController extends BaseScriptComponent {
         this.spawnSpark(c.pos, new vec3(Math.cos(sa) * 9, 8 + Math.random() * 10, Math.sin(sa) * 9), 0.7, 2.6)
         if (this.clock - this.lastPeckSound > 0.09) {
           this.lastPeckSound = this.clock
-          this.playOne(this.peckVoices, this.pick(this.peckTrack1, this.peckTrack2, this.peckTrack3), 0.1 + Math.random() * 0.08)
+          this.playOne(this.peckVoices, this.pick(this.peckTrack1, this.peckTrack2, this.peckTrack3), 0.1 + Math.random() * 0.08, c.pos)
         }
       }
     } else if (p.peckStage === 1) {
