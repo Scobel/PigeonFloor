@@ -6,8 +6,7 @@ import {PaperBirds} from "./PaperBirds"
 import {SkyBirds} from "./SkyBirds"
 import {Golconda} from "./Golconda"
 import {StoneBirds} from "./StoneBirds"
-import {GiantCrumb, HandFeed} from "./FeedExtras"
-import {LOAF_VERTS, LOAF_IDX, LOAF_JPG} from "./LoafData"
+import {GrowingChick} from "./Chick"
 import {CLIP_JOINTS, HIPS_LEN, POSE_FLAP, POSE_LAND, POSE_PECK, PoseClip} from "./PigeonClips"
 
 /**
@@ -71,7 +70,16 @@ const AREA_REACH = AREA_RADIUS + 160
 const AREA_LABELS: {[k: string]: string} = {hole: "1  Sky under the floor", sky: "3  Sky birds", paper: "2  Paper birds", golconda: "4  Hanging birds"}
 // The areas in order round the feeder, clockwise seen from above, starting with the hole straight ahead.
 // Add a name here and give it a builder to add another: the ring re-spaces itself.
-const AREA_RING = ["hole", "sky", "stone", "hand", "paper", "lump", "golconda"]
+const AREA_RING = ["hole", "sky", "stone", "chick", "paper", "golconda"]
+// What is written on the small stand by each place, in the manner of the feeder's own sign.
+const AREA_SIGNS: {[k: string]: string[]} = {
+  hole: ["Ceci n'est pas un trou.", "C'est le ciel, sous vos pieds."],
+  sky: ["Ceci n'est pas un vol.", "Le pain apprend le ciel."],
+  stone: ["Ceci n'est pas une statue.", "Elle attend son pain."],
+  chick: ["Ceci n'est pas un petit oiseau.", "Pas pour longtemps."],
+  paper: ["Ceci n'est pas du papier.", "Ceci n'est pas un oiseau."],
+  golconda: ["Ceci n'est pas une pluie.", "Personne ne tombe."]
+}
 type FoodArea = {onFood(x: number, z: number, eat: () => void): void}
 // DEBUG-VIEW: name of an area (or "stand") to put in front of the camera and feed by itself; "" when not testing
 const DEBUG_AREA: string = ""
@@ -389,8 +397,7 @@ export class FloorWindowController extends BaseScriptComponent {
   private roundTex: Texture | null = null
   private awake = false
   private stone: StoneBirds | null = null
-  private lump: GiantCrumb | null = null
-  private handFeed: HandFeed | null = null
+  private chick: GrowingChick | null = null
   private pressAt: vec2 | null = null
   private pressTime = 0
   private areaLabels: SceneObject[] = []
@@ -431,6 +438,7 @@ export class FloorWindowController extends BaseScriptComponent {
   private placeFrames = 0
   private hitSession: HitTestSession | null = null
   private hitTime = 0
+  private floorY: number | null = null
   /** Centre of the food stand on the floor (local XZ). */
   private standX = 0
   private standZ = 0
@@ -438,8 +446,11 @@ export class FloorWindowController extends BaseScriptComponent {
   private dishX = 0
   private dishZ = 3
   private realDt = 0
-  private handPos: {[k: string]: vec3 | null} = {left: null, right: null}
-  private handVel: {[k: string]: vec3} = {left: vec3.zero(), right: vec3.zero()}
+  // Where each wrist has been over the last quarter second while it holds a piece, for the throw
+  private handTrail: {[k: string]: {p: vec3; t: number}[]} = {left: [], right: []}
+  private floorHits: number[] = []
+  private floorRay = 0
+  private floorWait = 0
   // sound
   private ambience: AudioComponent | null = null
   private ambienceLevel = 0.08
@@ -619,12 +630,6 @@ export class FloorWindowController extends BaseScriptComponent {
       }
       this.playOne(this.handVoices, this.pickupTrack, 0.6)
     }
-    if (this.handFeed && this.areaAt(x, z) === this.handFeed) {
-      // In the ring where they eat only from the hand, the mouse holds the piece out at hand height there.
-      held.pos = new vec3(x, 95, z)
-      held.state = "cursor"
-      return
-    }
     // Into the flying birds' ring it is lobbed high, so one of them can take it out of the air.
     const T = this.areaAt(x, z) === this.sky && this.sky ? 1.1 : 0.75
     const restY = held.baseScale.y * 0.5 + 0.3
@@ -647,16 +652,6 @@ export class FloorWindowController extends BaseScriptComponent {
       return
     }
     const local = this.worldToLocal(info.hit.position)
-    if (this.handFeed && this.areaAt(local.x, local.z) === this.handFeed) {
-      // Here food is held out, never thrown: the piece goes to hand height over the point instead.
-      for (const c of this.crumbs) {
-        if (c.state === "cursor") {
-          c.pos = new vec3(local.x, 95, local.z)
-          return
-        }
-      }
-      return
-    }
     for (const c of this.crumbs) {
       if (c.state === "cursor") {
         const T = 0.75
@@ -714,30 +709,101 @@ export class FloorWindowController extends BaseScriptComponent {
     const c = this.spawnCrumb(at)
     if (c) {
       c.hand = handType
-      this.handPos[handType] = null
-      this.handVel[handType] = vec3.zero()
+      this.handTrail[handType] = []
       this.playOne(this.handVoices, this.pickupTrack, 0.6)
     }
   }
 
-  /** The pinch opens: the piece keeps whatever motion the hand had, so a flick of the wrist tosses it. */
+  /**
+   * How the hand was moving when it threw. The wrist is measured, not the fingertips (they jump as the pinch
+   * opens), and the fastest stretch of the last fifth of a second is taken, not the last frame: by the time
+   * the pinch is seen to open the hand is already slowing down.
+   */
+  private throwVelocity(handType: "left" | "right"): vec3 {
+    const trail = this.handTrail[handType]
+    const now = getTime()
+    let best = vec3.zero()
+    let bestSpeed = 0
+    for (let i = 0; i < trail.length; i++) {
+      if (now - trail[i].t > 0.2) {
+        continue
+      }
+      // against the sample about 50 ms after it, so one noisy frame does not decide the throw
+      for (let j = i + 1; j < trail.length; j++) {
+        const span = trail[j].t - trail[i].t
+        if (span < 0.045) {
+          continue
+        }
+        const v = trail[j].p.sub(trail[i].p).uniformScale(1 / span)
+        if (v.length > bestSpeed) {
+          bestSpeed = v.length
+          best = v
+        }
+        break
+      }
+    }
+    return best
+  }
+
+  /**
+   * A throw that would come down just short of or just past a place is bent a little so that it lands inside:
+   * nobody can judge four metres to a hand's breadth. A throw that is nowhere near is left alone.
+   */
+  private aimAssist(from: vec3, v: vec3): vec3 {
+    const restY = 1.1
+    // time to reach the floor
+    const disc = v.y * v.y + 2 * GRAVITY * Math.max(0, from.y - restY)
+    const T = (v.y + Math.sqrt(disc)) / GRAVITY
+    if (!(T > 0.05)) {
+      return v
+    }
+    const lx = from.x + v.x * T
+    const lz = from.z + v.z * T
+    let best: vec2 | null = null
+    let bestMiss = 75
+    for (const name of AREA_RING) {
+      const c = this.areaCentre(name)
+      const r = name === "hole" ? this.maxRadius * 0.7 : AREA_RADIUS
+      const d = Math.sqrt((lx - c.x) * (lx - c.x) + (lz - c.y) * (lz - c.y))
+      if (d <= r * 0.85) {
+        return v // already well inside
+      }
+      const miss = d - r * 0.85
+      if (miss < bestMiss) {
+        bestMiss = miss
+        // the nearest point comfortably inside
+        const k = (r * 0.8) / d
+        best = new vec2(c.x + (lx - c.x) * k, c.y + (lz - c.y) * k)
+      }
+    }
+    if (!best) {
+      return v
+    }
+    return new vec3((best.x - from.x) / T, v.y, (best.y - from.z) / T)
+  }
+
+  /** The pinch opens: the piece keeps the motion the hand had, so a flick of the wrist tosses it. */
   private letGo(handType: "left" | "right") {
     for (const c of this.crumbs) {
       if (c.state === "held" && c.hand === handType) {
         c.state = "falling"
         c.hand = null
         c.age = 0
-        let v = this.handVel[handType]
+        let v = this.throwVelocity(handType)
         const speed = v.length
-        if (speed < 30) {
+        if (speed < 35) {
+          // Simply let go of: it drops.
           v = vec3.zero()
-        } else if (speed > 520) {
-          v = v.uniformScale(520 / speed)
+        } else {
+          if (speed > 560) {
+            v = v.uniformScale(560 / speed)
+          }
+          v = this.aimAssist(c.pos, v)
         }
-        // A little is lost as the fingers open.
-        c.vel = v.uniformScale(0.85)
+        c.vel = v
       }
     }
+    this.handTrail[handType] = []
   }
 
   private worldToLocal(p: vec3): vec3 {
@@ -2234,24 +2300,55 @@ export class FloorWindowController extends BaseScriptComponent {
       this.startFloorSearch()
       return
     }
-    // Refine the height once from the real floor, if the device can see it.
+    // The height is then taken from the real floor. The floor is looked for where the depth camera can see it
+    // well, a step or two in front of the wearer, not out at the hole five metres off; a level floor is at the
+    // same height there. Several readings are taken and the middle one used, so a chair leg or a bad frame
+    // cannot set the floor, and the scene is eased to it, never jumped.
     if (this.hitSession) {
       this.hitTime += dt
-      const p = t.getWorldPosition()
-      const camY = this.camera.getTransform().getWorldPosition().y
+      const camT = this.camera.getTransform()
+      const cam = camT.getWorldPosition()
+      let fwd = camT.back
+      fwd = new vec3(fwd.x, 0, fwd.z)
+      fwd = fwd.length > 0.01 ? fwd.normalize() : new vec3(0, 0, -1)
+      const side = new vec3(fwd.z, 0, -fwd.x)
+      // The depth map changes only a few times a second: asking every frame would read the same thing again.
+      this.floorWait -= dt
+      const ask = this.floorWait <= 0
+      if (ask) {
+        this.floorWait = 0.2
+      }
+      // a different spot each time: 90 to 210 cm ahead, a little to either side
+      this.floorRay++
+      const ahead = 90 + (this.floorRay % 4) * 40
+      const across = ((this.floorRay % 3) - 1) * 35
+      const aim = cam.add(fwd.uniformScale(ahead)).add(side.uniformScale(across))
       const session = this.hitSession
-      session.hitTest(new vec3(p.x, camY - 20, p.z), new vec3(p.x, camY - 260, p.z), (hit) => {
-        if (!hit || this.hitSession !== session) {
-          return
-        }
-        if (hit.normal.y > 0.85) {
-          const cur = this.getTransform().getWorldPosition()
-          this.getTransform().setWorldPosition(new vec3(cur.x, hit.position.y, cur.z))
-          this.stopFloorSearch()
-        }
-      })
-      if (this.hitTime > 4) {
+      if (ask) {
+        session.hitTest(cam, new vec3(aim.x, cam.y - 260, aim.z), (hit) => {
+          if (!hit || this.hitSession !== session) {
+            return
+          }
+          const below = cam.y - hit.position.y
+          // level, and where a floor can be under someone standing or sitting
+          if (hit.normal.y > 0.92 && below > 70 && below < 230) {
+            this.floorHits.push(hit.position.y)
+          }
+        })
+      }
+      if (this.floorHits.length >= 5) {
+        const sorted = this.floorHits.slice().sort((a, b) => a - b)
+        this.floorY = sorted[Math.floor(sorted.length / 2)]
+      }
+      if (this.floorHits.length >= 15 || this.hitTime > 30) {
         this.stopFloorSearch()
+      }
+    }
+    if (this.floorY !== null) {
+      const cur = t.getWorldPosition()
+      const d = this.floorY - cur.y
+      if (Math.abs(d) > 0.05) {
+        t.setWorldPosition(new vec3(cur.x, cur.y + d * Math.min(1, dt * 3), cur.z))
       }
     }
   }
@@ -2301,15 +2398,14 @@ export class FloorWindowController extends BaseScriptComponent {
         paper: this.paper,
         golconda: this.golconda,
         stone: this.stone,
-        lump: this.lump,
-        hand: this.handFeed
+        chick: this.chick
       }
       return areas[name] || null
     }
     return null
   }
 
-  /** Stone birds, the giant crumb and feeding from the hand. */
+  /** Stone birds, and the chick that grows. */
   private buildExtras() {
     if (!this.pigeonPrefab) {
       return
@@ -2353,95 +2449,35 @@ export class FloorWindowController extends BaseScriptComponent {
     this.stone.plinthTop = 62.2
     this.stone.heading = Math.atan2(this.standX - at.x, this.standZ - at.y) + 0.75
 
-    // The loaf: a real sourdough boule (see LoafData). Its colour arrives a moment after start; until then it
-    // is a plain warm brown.
-    const breadMat = this.texMat(this.makeTexture(2, (u, v, out) => {
-      out[0] = 0.62
-      out[1] = 0.4
-      out[2] = 0.2
-      out[3] = 1
-    }), new vec4(1, 1, 1, 1), BlendMode.Disabled)
-    breadMat.mainPass.depthWrite = true
-    breadMat.mainPass.twoSided = false
-    Base64.decodeTextureAsync(
-      LOAF_JPG,
-      (tex) => {
-        breadMat.mainPass.baseTex = tex
-      },
-      () => {
-        print("PigeonFloor: the loaf's texture could not be read")
-      }
-    )
-    const loafVerts = LOAF_VERTS
-    const loafIdx = LOAF_IDX
-    this.lump = new GiantCrumb(root, this.pigeonPrefab, this.pigeonScale, (parent) => {
-      return this.makeVisual("Loaf", loafVerts, loafIdx, breadMat, 6, false, parent)
-    })
-    at = this.areaCentre("lump")
-    this.lump.x = at.x
-    this.lump.z = at.y
-    this.lump.radius = AREA_RADIUS
-
-    this.handFeed = new HandFeed(root, this.pigeonPrefab, this.pigeonScale)
-    at = this.areaCentre("hand")
-    this.handFeed.x = at.x
-    this.handFeed.z = at.y
-    this.handFeed.radius = AREA_RADIUS
-    // The perch: a slim brass post with a bar across it, the bar square to the feeder so the bird on it looks
-    // back at whoever is feeding.
-    const brass = this.roundPaint(0.95, 0.74, 0.38)
-    const postV: number[] = []
-    const postI: number[] = []
-    this.lathe(
-      [
-        [0, 0],
-        [9, 0],
-        [9, 1.2],
-        [2.2, 3.2],
-        [1.2, 6],
-        [1.2, 104],
-        [0, 104]
-      ],
-      postV,
-      postI
-    )
-    const post = this.makeVisual("PerchPost", postV, postI, brass, 5, false, root)
-    const barV: number[] = []
-    const barI: number[] = []
-    this.lathe(
-      [
-        [0, -15],
-        [1.6, -15],
-        [1.1, -13.5],
-        [1.1, 13.5],
-        [1.6, 15],
-        [0, 15]
-      ],
-      barV,
-      barI
-    )
-    const bar = this.makeVisual("PerchBar", barV, barI, brass, 5, false, root)
-    const perchHeading = Math.atan2(this.standX - at.x, this.standZ - at.y)
-    if (post) {
-      post.getTransform().setLocalPosition(new vec3(at.x, 0.2, at.y))
-    }
-    if (bar) {
-      bar.getTransform().setLocalPosition(new vec3(at.x, 104, at.y))
-      bar.getTransform().setLocalRotation(quat.angleAxis(perchHeading, vec3.up()).multiply(quat.angleAxis(Math.PI / 2, vec3.forward())))
-    }
-    this.handFeed.perch = new vec3(at.x, 105.2, at.y)
-    this.handFeed.heading = perchHeading
+    this.chick = new GrowingChick(root, this.pigeonPrefab, this.pigeonScale)
+    at = this.areaCentre("chick")
+    this.chick.x = at.x
+    this.chick.z = at.y
+    this.chick.radius = AREA_RADIUS
+    this.chick.heading = Math.atan2(this.standX - at.x, this.standZ - at.y)
   }
 
-  /** A bright ring on the floor round every area, with its name standing on the side nearest the feeder. */
+  /**
+   * What marks each place: a faint line of light on the floor round where the food is to be thrown, a soft pool
+   * of light inside it, and a small stand at its edge with a sentence on it, in the manner of the feeder's.
+   */
   private buildAreaMarkers() {
     const root = global.scene.createSceneObject("AreaMarkers")
     root.setParent(this.sceneObject)
     root.layer = this.sceneObject.layer
-    // No lines on the floor. Each place is told by what lives there (the flock overhead, the hanging grid, the
-    // sheets of paper in the air, the statue, the loaf, the bird on its perch), standing in a soft pool of light
-    // that has no edge.
     const pool = this.glow(1, 0.9, 0.72, 0.5)
+    const white = this.makeTexture(2, (u, v, out) => {
+      out[0] = 1
+      out[1] = 1
+      out[2] = 1
+      out[3] = 1
+    })
+    // Additive, and very little of it: a wide breath of light with a fine line down the middle.
+    const haze = this.texMat(white, new vec4(0.05, 0.045, 0.036, 1), BlendMode.Add)
+    const line = this.texMat(white, new vec4(0.13, 0.117, 0.09, 1), BlendMode.Add)
+    const column = this.roundPaint(0.74, 0.66, 0.54)
+    const cream = this.flat(0.97, 0.9, 0.7)
+    const brown = this.flat(0.3, 0.18, 0.09)
     for (const name of AREA_RING) {
       const c = this.areaCentre(name)
       if (name !== "hole") {
@@ -2449,6 +2485,26 @@ export class FloorWindowController extends BaseScriptComponent {
         light.getTransform().setLocalPosition(new vec3(c.x, 0.35, c.y))
         light.getTransform().setLocalRotation(quat.angleAxis(-Math.PI / 2, vec3.right()))
         light.getTransform().setLocalScale(new vec3(AREA_RADIUS * 3, AREA_RADIUS * 3, 1))
+        const rings: [number, Material][] = [
+          [5, haze],
+          [0.5, line]
+        ]
+        for (const [half, mat] of rings) {
+          const rv: number[] = []
+          const ri: number[] = []
+          this.lathe(
+            [
+              [AREA_RADIUS - half, 0],
+              [AREA_RADIUS + half, 0]
+            ],
+            rv,
+            ri
+          )
+          const ring = this.makeVisual("Bound_" + name, rv, ri, mat, 57, true, root)
+          if (ring) {
+            ring.getTransform().setLocalPosition(new vec3(c.x, 0.4, c.y))
+          }
+        }
         // The floor inside the ring is a target like the glass, so the cursor shows on it and food can be sent there.
         const touch = global.scene.createSceneObject("RingTouch_" + name)
         touch.setParent(root)
@@ -2461,6 +2517,84 @@ export class FloorWindowController extends BaseScriptComponent {
         const interactable = touch.createComponent(Interactable.getTypeName()) as Interactable
         interactable.onInteractorTriggerStart.add((e: InteractorEvent) => this.onGlassTriggered(e))
       }
+      this.buildSignStand(root, name, c, column, cream, brown)
+    }
+  }
+
+  /**
+   * A small stand at the edge of a place, on the feeder's side of it and a little round to the right so it is
+   * not in the way of a throw: a turned post with a cream card on it, leaning back, facing the feeder.
+   */
+  private buildSignStand(root: SceneObject, name: string, c: vec2, column: Material, cream: Material, brown: Material) {
+    const lines = AREA_SIGNS[name]
+    if (!lines) {
+      return
+    }
+    const edge = (name === "hole" ? Math.max(AREA_RADIUS, this.maxRadius) : AREA_RADIUS) + 16
+    const toFeeder = Math.atan2(this.standX - c.x, this.standZ - c.y)
+    const a = toFeeder - 0.6
+    const px = c.x + Math.sin(a) * edge
+    const pz = c.y + Math.cos(a) * edge
+    const stand = global.scene.createSceneObject("SignStand_" + name)
+    stand.setParent(root)
+    stand.layer = this.sceneObject.layer
+    stand.getTransform().setLocalPosition(new vec3(px, 0, pz))
+    // It faces whoever stands at the feeder.
+    stand.getTransform().setLocalRotation(quat.angleAxis(Math.atan2(this.standX - px, this.standZ - pz), vec3.up()))
+    const pv: number[] = []
+    const pi: number[] = []
+    this.lathe(
+      [
+        [9, 0],
+        [9, 1.4],
+        [7.4, 2.2],
+        [4, 3.4],
+        [2.6, 6.5],
+        [2.1, 30],
+        [2.8, 44],
+        [2.1, 58],
+        [2.3, 72],
+        [3.6, 76],
+        [0.01, 77]
+      ],
+      pv,
+      pi
+    )
+    this.makeVisual("SignPost", pv, pi, column, 5, true, stand)
+    const W = 46
+    const H = 17
+    const card = global.scene.createSceneObject("SignCard")
+    card.setParent(stand)
+    card.layer = this.sceneObject.layer
+    card.getTransform().setLocalPosition(new vec3(0, 77 + H * 0.45, 0.6))
+    card.getTransform().setLocalRotation(quat.angleAxis(-0.38, vec3.right()))
+    const back = this.quadObject("SignBack", card, brown, 6)
+    back.getTransform().setLocalPosition(new vec3(0, 0, -0.25))
+    back.getTransform().setLocalRotation(quat.angleAxis(Math.PI, vec3.up()))
+    back.getTransform().setLocalScale(new vec3(W + 1.6, H + 1.6, 1))
+    const rim = this.quadObject("SignEdge", card, brown, 6)
+    rim.getTransform().setLocalPosition(new vec3(0, 0, -0.1))
+    rim.getTransform().setLocalScale(new vec3(W + 1.6, H + 1.6, 1))
+    const face = this.quadObject("SignFace", card, cream, 7)
+    face.getTransform().setLocalScale(new vec3(W, H, 1))
+    const lineH = (H - 3) / lines.length
+    for (let i = 0; i < lines.length; i++) {
+      const o = global.scene.createSceneObject("SignLine")
+      o.setParent(card)
+      o.layer = this.sceneObject.layer
+      o.getTransform().setLocalPosition(new vec3(0, (H - 3) / 2 - lineH * (i + 0.5), 0.12))
+      const text = o.createComponent("Component.Text") as Text
+      if (this.signFont) {
+        text.font = this.signFont
+      }
+      text.text = lines[i]
+      text.horizontalAlignment = HorizontalAlignment.Center
+      text.verticalAlignment = VerticalAlignment.Center
+      text.worldSpaceRect = Rect.create(-(W - 3) / 2, (W - 3) / 2, -lineH * 0.42, lineH * 0.42)
+      text.sizeToFit = true
+      text.depthTest = true
+      text.textFill.color = new vec4(0.1, 0.05, 0.02, 1)
+      text.setRenderOrder(8)
     }
   }
 
@@ -2481,11 +2615,8 @@ export class FloorWindowController extends BaseScriptComponent {
     if (this.stone) {
       this.stone.populate()
     }
-    if (this.lump) {
-      this.lump.populate()
-    }
-    if (this.handFeed) {
-      this.handFeed.populate()
+    if (this.chick) {
+      this.chick.populate()
     }
   }
 
@@ -2559,14 +2690,13 @@ export class FloorWindowController extends BaseScriptComponent {
         } else if (hand.isTracked()) {
           c.pos = this.worldToLocal(this.pinchPoint(c.hand))
           c.obj.getTransform().setLocalPosition(c.pos)
-          // Remember how the hand is moving, for the toss.
-          const prev = this.handPos[c.hand]
-          if (prev && this.realDt > 0.001) {
-            const inst = c.pos.sub(prev).uniformScale(1 / this.realDt)
-            const k = Math.min(1, this.realDt * 16)
-            this.handVel[c.hand] = this.handVel[c.hand].add(inst.sub(this.handVel[c.hand]).uniformScale(k))
+          // Remember how the wrist is moving, for the toss.
+          const trail = this.handTrail[c.hand]
+          const now = getTime()
+          trail.push({p: this.worldToLocal(hand.wrist.position), t: now})
+          while (trail.length > 0 && now - trail[0].t > 0.25) {
+            trail.shift()
           }
-          this.handPos[c.hand] = c.pos
         }
         continue
       }
@@ -3905,25 +4035,8 @@ export class FloorWindowController extends BaseScriptComponent {
     if (this.stone) {
       this.stone.update(dt)
     }
-    if (this.lump) {
-      this.lump.update(dt)
-    }
-    if (this.handFeed) {
-      // A piece held in the hand inside the ring is an offer; the bird that eats it takes it from the fingers.
-      let offered: Crumb | null = null
-      for (const c of this.crumbs) {
-        if ((c.state === "held" || c.state === "cursor") && this.handFeed.inside(c.pos.x, c.pos.z)) {
-          offered = c
-          break
-        }
-      }
-      const piece = offered
-      this.handFeed.update(dt, piece ? piece.pos : null, () => {
-        if (piece) {
-          piece.state = "falling"
-          piece.caught = true
-        }
-      })
+    if (this.chick) {
+      this.chick.update(dt)
     }
     if (this.camera) {
       // The names of the areas turn to face whoever is looking.

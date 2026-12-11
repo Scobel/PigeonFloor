@@ -4,7 +4,7 @@
  * shudders, the stone lets go, and the bird inside flies off.
  */
 
-import {blendClips, wakeClips} from "./FeedExtras"
+import {blendClips, wakeClips, startClips} from "./FeedExtras"
 
 const MAX_STATUES = 6
 const STONE_TIME = 14
@@ -178,7 +178,7 @@ export class StoneBirds {
       if (!b.playing) {
         wakeClips(b.player)
         blendClips(b.player, flap, speed)
-        b.player.playAll()
+        startClips(b.player)
         b.playing = true
       }
       blendClips(b.player, flap, speed)

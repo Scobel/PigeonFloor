@@ -4,7 +4,7 @@
  * the floor, and when food lands there the nearest come down, stand on the floor to eat it, and go up again.
  */
 
-import {blendClips, wakeClips} from "./FeedExtras"
+import {blendClips, wakeClips, startClips} from "./FeedExtras"
 
 const FLAP_CLIP = "Pigeon_Rig_v2|Pigeon_Flap"
 const IDLE_CLIP = "Pigeon_Rig_v2|Pigeon_Idle"
@@ -91,7 +91,7 @@ export class SkyBirds {
         try {
           wakeClips(player)
           blendClips(player, 1, 1)
-          player.playAll()
+          startClips(player)
           blendClips(player, 1, 1)
           const flap = player.getClip(FLAP_CLIP)
           if (flap) {
@@ -373,6 +373,10 @@ export class SkyBirds {
         }
         if (idle) {
           idle.weight = ground
+          // It had no weight when the clips were started, so it is not running: start it as the bird lands.
+          if (ground > 0.001 && !b.player.getClipIsPlaying(IDLE_CLIP)) {
+            b.player.playClip(IDLE_CLIP)
+          }
         }
       }
     }

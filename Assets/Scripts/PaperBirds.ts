@@ -4,7 +4,7 @@
  * settle on the food. They stay lying where they land; when there are too many, the oldest lifts away again.
  */
 
-import {blendClips, wakeClips} from "./FeedExtras"
+import {blendClips, wakeClips, startClips} from "./FeedExtras"
 
 const FLAP_CLIP = "Pigeon_Rig_v2|Pigeon_Flap"
 const THICKNESS = 0.03
@@ -134,7 +134,7 @@ export class PaperBirds {
       try {
         wakeClips(player)
         blendClips(player, 1, 0)
-        player.playAll()
+        startClips(player)
         blendClips(player, 1, 0)
         const flap = player.getClip(FLAP_CLIP)
         if (flap) {

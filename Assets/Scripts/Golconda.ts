@@ -4,7 +4,7 @@
  * straight down, without a wingbeat; when it is eaten they go straight back up to their places.
  */
 
-import {blendClips, wakeClips} from "./FeedExtras"
+import {blendClips, wakeClips, startClips} from "./FeedExtras"
 
 const IDLE_CLIP = "Pigeon_Rig_v2|Pigeon_Idle"
 
@@ -107,7 +107,7 @@ export class Golconda {
       try {
         wakeClips(player)
         blendClips(player, 0, 0)
-        player.playAll()
+        startClips(player)
         blendClips(player, 0, 0)
         const idle = player.getClip(IDLE_CLIP)
         if (idle) {
