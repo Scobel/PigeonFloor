@@ -28,7 +28,7 @@ import {CLIP_JOINTS, HIPS_LEN, POSE_FLAP, POSE_LAND, POSE_PECK, PoseClip} from "
 
 // The plain unlit material with its texture laid over the screen rather than over the mesh.
 // How long the scene takes to come in through the light, in seconds.
-const REVEAL_TIME = 2.8
+const REVEAL_TIME = 3
 // How far below the floor the sky lies, in centimetres.
 const SKY_DEPTH = 3000
 const SKY_BIRD_MATERIAL = requireAsset("../FW_SkyBird.mat") as Material
@@ -450,6 +450,7 @@ export class FloorWindowController extends BaseScriptComponent {
   private revealed = false
   private revealT = -1
   private revealMoteT = 0
+  private hint: {obj: SceneObject; text: Text; a: number} | null = null
   private curtain: {obj: SceneObject; mat: Material} | null = null
   private leaks: {obj: SceneObject; mat: Material; delay: number; col: vec3; y: number}[] = []
   private floorY: number | null = null
@@ -465,6 +466,7 @@ export class FloorWindowController extends BaseScriptComponent {
   // A handful: how long each open palm has been scooping, and how long since it stopped being a cup.
   private cupScoop: {[k: string]: number} = {left: 0, right: 0}
   private cupLost: {[k: string]: number} = {left: 0, right: 0}
+  private cupAway: {[k: string]: number} = {left: 0, right: 0}
   private floorHits: number[] = []
   private floorRay = 0
   private floorWait = 0
@@ -858,6 +860,8 @@ export class FloorWindowController extends BaseScriptComponent {
         } else {
           this.cupScoop[handType] = 0.12
         }
+        // Lifting the hand out of the dish is not a throw: the motion is only read once it is well clear.
+        this.cupAway[handType] = atDish ? 0 : this.cupAway[handType] + dt
         // Four lie in the palm and the rest sit on top of them.
         for (let i = 0; i < mine.length; i++) {
           const top = i >= 4
@@ -869,7 +873,7 @@ export class FloorWindowController extends BaseScriptComponent {
           c.obj.getTransform().setLocalPosition(c.pos)
         }
         // A sharp lift of the hand throws the lot.
-        if (mine.length > 0 && !atDish) {
+        if (mine.length > 0 && this.cupAway[handType] > 0.5) {
           const v = this.throwVelocity(handType)
           if (v.length > 170 && v.y > 50) {
             this.spill(handType, mine, v)
@@ -2468,19 +2472,18 @@ export class FloorWindowController extends BaseScriptComponent {
       }
       this.placed = true
       this.startFloorSearch()
-      // Out of sight until the floor is known, so nothing is ever seen at the wrong height. The Preview panel has
-      // no floor to find, so there it appears at once.
-      t.setLocalScale(new vec3(0.001, 0.001, 0.001))
-      if (global.deviceInfoSystem.isEditor() || !this.hitSession) {
+      // Out of sight until the floor is known, so nothing is ever seen at the wrong height.
+      t.setLocalScale(new vec3(0.000001, 0.000001, 0.000001))
+      if (!this.hitSession) {
         this.reveal()
       }
       return
     }
+    this.updateHint(dt)
     if (!this.revealed) {
       // The floor is settled (the search stops itself once six readings agree), or it could not be seen in
       // eight seconds and the guessed height has to do.
-      const settled = this.floorY !== null && !this.hitSession
-      if (settled || this.hitTime > 8) {
+      if (!this.hitSession || this.hitTime > 8) {
         if (this.floorY !== null) {
           const cur = t.getWorldPosition()
           t.setWorldPosition(new vec3(cur.x, this.floorY, cur.z))
@@ -2505,35 +2508,40 @@ export class FloorWindowController extends BaseScriptComponent {
       // The depth map changes only a few times a second: asking every frame would read the same thing again.
       this.floorWait -= dt
       const ask = this.floorWait <= 0
-      if (ask) {
-        this.floorWait = 0.2
-      }
       // The depth map covers only what the glasses are looking at, so the rays go out through the view itself,
-      // a different one each time: from a little below the line of sight down to steeply below it, and a little
-      // to either side. Whenever the wearer glances at the floor (they are led to, by the hole) some of them land.
-      this.floorRay++
-      const look = camT.back
-      const flat = Math.sqrt(look.x * look.x + look.z * look.z)
-      const pitch = Math.atan2(look.y, Math.max(1e-4, flat)) - (0.1 + (this.floorRay % 4) * 0.13)
-      const yaw = ((this.floorRay % 3) - 1) * 0.2
-      const cp = Math.cos(Math.max(-1.45, pitch))
-      const sp = Math.sin(Math.max(-1.45, pitch))
-      const dir = fwd
-        .uniformScale(cp * Math.cos(yaw))
-        .add(side.uniformScale(cp * Math.sin(yaw)))
-        .add(new vec3(0, sp, 0))
+      // two each time and different ones each time: from a little below the line of sight down to steeply below
+      // it, and a little to either side. Whenever the wearer glances at the floor some of them land. The rays are
+      // counted per ray, not per frame: at a steady frame rate a per-frame count lands on the same angle every
+      // time, and that one angle may never reach the floor.
       const session = this.hitSession
-      if (ask && dir.y < -0.12) {
-        session.hitTest(cam, cam.add(dir.uniformScale(700)), (hit) => {
-          if (!hit || this.hitSession !== session) {
-            return
+      if (ask) {
+        this.floorWait = 0.1
+        const look = camT.back
+        const flat = Math.sqrt(look.x * look.x + look.z * look.z)
+        for (let k = 0; k < 2; k++) {
+          this.floorRay++
+          const pitch = Math.atan2(look.y, Math.max(1e-4, flat)) - (0.2 + (this.floorRay % 4) * 0.12)
+          const yaw = ((this.floorRay % 3) - 1) * 0.2
+          const cp = Math.cos(Math.max(-1.45, pitch))
+          const sp = Math.sin(Math.max(-1.45, pitch))
+          const dir = fwd
+            .uniformScale(cp * Math.cos(yaw))
+            .add(side.uniformScale(cp * Math.sin(yaw)))
+            .add(new vec3(0, sp, 0))
+          if (dir.y >= -0.12) {
+            continue
           }
-          const below = cam.y - hit.position.y
-          // level, and where a floor can be under someone standing or sitting
-          if (hit.normal.y > 0.92 && below > 70 && below < 230) {
-            this.floorHits.push(hit.position.y)
-          }
-        })
+          session.hitTest(cam, cam.add(dir.uniformScale(900)), (hit) => {
+            if (!hit || this.hitSession !== session) {
+              return
+            }
+            const below = cam.y - hit.position.y
+            // level, and where a floor can be under someone standing or sitting
+            if (hit.normal.y > 0.92 && below > 70 && below < 230) {
+              this.floorHits.push(hit.position.y)
+            }
+          })
+        }
       }
       if (this.floorHits.length >= 5) {
         // A table or a sofa is level too, and higher: the floor is the lowest level thing seen. The second
@@ -2548,7 +2556,9 @@ export class FloorWindowController extends BaseScriptComponent {
         if (this.floorY === null || Math.abs(y - this.floorY) > 1.5) {
           this.floorY = y
         }
-        if (near.length >= 6) {
+        // A table is level too. Readings this far below the eyes can only be floor; nearer ones are not
+        // trusted to be, and the looking goes on in case the floor shows up lower down.
+        if (near.length >= 6 && cam.y - y > 105) {
           this.stopFloorSearch()
         }
       }
@@ -2600,7 +2610,7 @@ export class FloorWindowController extends BaseScriptComponent {
     }
     for (let i = 0; i < spots.length; i++) {
       const mat = this.glow(1, 1, 1, 0)
-      const obj = this.quadObject("LightLeak", this.sceneObject, mat, 8990)
+      const obj = this.quadObject("LightLeak", this.sceneObject, mat, 9010)
       const y = 35 + Math.random() * 40
       obj.getTransform().setLocalPosition(new vec3(spots[i].x, y, spots[i].y))
       obj.getTransform().setLocalScale(new vec3(1, 1, 1))
@@ -2610,6 +2620,65 @@ export class FloorWindowController extends BaseScriptComponent {
     // The birds of every place come in as it clears, so each ring can be seen for what it is.
     this.wakeAreas()
     this.playOne(this.birdVoices, this.pick(this.flapTrack1, this.flapTrack2, null), 0.4, new vec3(this.standX, 60, this.standZ))
+  }
+
+  /**
+   * Nothing can be shown until the floor has been seen, and it is only seen when it is looked at: so if it has
+   * not turned up after a moment, a line of writing hangs in the air a little below eye level and asks.
+   */
+  private updateHint(dt: number) {
+    if (!this.camera) {
+      return
+    }
+    const want = !this.revealed && this.hitSession !== null && this.hitTime > 3
+    if (!this.hint) {
+      if (!want) {
+        return
+      }
+      const obj = global.scene.createSceneObject("FloorHint")
+      obj.layer = this.sceneObject.layer
+      const text = obj.createComponent("Component.Text") as Text
+      if (this.signFont) {
+        text.font = this.signFont
+      }
+      text.text = "Regardez par terre."
+      text.horizontalAlignment = HorizontalAlignment.Center
+      text.worldSpaceRect = Rect.create(-34, 34, -4, 4)
+      text.sizeToFit = true
+      text.depthTest = false
+      text.textFill.color = new vec4(1, 0.93, 0.78, 0)
+      text.setRenderOrder(8000)
+      this.hint = {obj, text, a: 0}
+      obj.getTransform().setWorldPosition(this.hintSpot())
+    }
+    const h = this.hint
+    h.a = Math.max(0, Math.min(1, h.a + (want ? dt / 0.7 : -dt / 0.5)))
+    if (!want && h.a <= 0) {
+      h.obj.destroy()
+      this.hint = null
+      return
+    }
+    h.text.textFill.color = new vec4(1, 0.93, 0.78, h.a * 0.9)
+    // It keeps its place in the room and only drifts after the head, so it reads as a thing there, not a label.
+    const t = h.obj.getTransform()
+    const p = t.getWorldPosition()
+    const to = this.hintSpot()
+    const np = p.add(to.sub(p).uniformScale(Math.min(1, dt * 1.6)))
+    t.setWorldPosition(np)
+    const cam = this.camera.getTransform().getWorldPosition()
+    const face = new vec3(cam.x - np.x, 0, cam.z - np.z)
+    if (face.length > 1) {
+      t.setWorldRotation(quat.lookAt(face.normalize(), vec3.up()))
+    }
+  }
+
+  private hintSpot(): vec3 {
+    const camT = this.camera.getTransform()
+    const cam = camT.getWorldPosition()
+    let fwd = camT.back
+    fwd = new vec3(fwd.x, 0, fwd.z)
+    fwd = fwd.length > 0.01 ? fwd.normalize() : new vec3(0, 0, -1)
+    return new vec3(cam.x + fwd.x * 110, cam.y - 34, cam.z + fwd.z * 110)
   }
 
   private updateReveal(dt: number) {
@@ -2623,8 +2692,8 @@ export class FloorWindowController extends BaseScriptComponent {
     for (const l of this.leaks) {
       const k = Math.max(0, Math.min(1, (this.revealT - l.delay * T * 0.3) / (T * 0.75)))
       // Swells quickly, lingers, thins away; all the while it widens and lifts.
-      const f = Math.pow(Math.sin(Math.PI * Math.pow(k, 0.6)), 1.5) * 0.8
-      const sc = 90 + 330 * k
+      const f = Math.pow(Math.sin(Math.PI * Math.pow(k, 0.6)), 1.5) * 0.75
+      const sc = 280 + 560 * k
       const p = l.obj.getTransform().getLocalPosition()
       l.obj.getTransform().setLocalPosition(new vec3(p.x, l.y + 45 * k, p.z))
       l.obj.getTransform().setLocalScale(new vec3(sc, sc, sc))
